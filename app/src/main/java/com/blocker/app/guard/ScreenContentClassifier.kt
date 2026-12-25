@@ -150,12 +150,26 @@ object ScreenContentClassifier {
     val SETTINGS_PACKAGES = setOf(
         "com.android.settings",
         "com.samsung.android.settings",
+        "com.samsung.android.settings.intelligence",
         "com.samsung.accessibility",
         "com.samsung.android.lool",
+        "com.samsung.android.devicecare",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.samsung.android.permissioncontroller",
         "com.miui.securitycenter",
         "com.coloros.safecenter",
         "com.oplus.safecenter"
     )
+
+    fun isSettingsPackage(packageName: String): Boolean {
+        if (packageName == "com.blocker.app") return false
+        val low = packageName.lowercase()
+        return low in SETTINGS_PACKAGES ||
+            low.contains("settings") ||
+            low.contains("permissioncontroller") ||
+            low.contains("accessibility")
+    }
 
     const val SAMSUNG_SECURE_FOLDER_PKG = "com.samsung.knox.securefolder"
 
@@ -342,20 +356,55 @@ object ScreenContentClassifier {
         "psiphon"
     )
 
-    // Settings screens that allow tampering with Blocker itself (Stock Android + Samsung One UI 6.1/7.0)
+    // Settings screens that allow tampering with or uninstalling Blocker (Stock Android + Samsung One UI 6.1/7.0)
     private val BLOCKER_TAMPER_KEYWORDS = listOf(
         // Accessibility (Stock + One UI)
         "accessibilit", "raccourci", "shortcut", "utiliser blocker", "use blocker",
-        "applications installées", "installed apps", "services installés",
+        "applications installées", "applis installées", "installed apps",
+        "services installés", "services téléchargés", "downloaded apps", "downloaded services",
         // Device Admin (Stock + One UI)
-        "administrateur", "admin. de l'appareil", "device admin", "désactiver cette appli",
-        "deactivate this device admin", "désactiver l'appli", "deactivate", "révoquer", "revoke",
-        // App Info / Force Stop / Uninstall / Clear Storage / Samsung Deep Sleep
-        "forcer l'arrêt", "force stop", "désinstaller", "uninstall",
+        "administrateur", "administration de l'appareil", "admin. de l'appareil", "admin. appareil",
+        "applis d'admin", "application d'administration", "device admin",
+        "désactiver cette appli", "deactivate this device admin", "désactiver l'appli",
+        "désactiver et désinstaller", "deactivate & uninstall", "supprimer et désinstaller",
+        "remove and uninstall", "deactivate", "révoquer", "revoke", "accès spécial", "special access",
+        // App Info / Force Stop / Uninstall / Clear Storage / Samsung Device Care & Deep Sleep
+        "forcer l'arrêt", "force stop", "désinstaller", "uninstall", "supprimer l'appli",
         "effacer les données", "effacer le stockage", "clear data", "clear storage",
-        "supprimer les données", "infos sur l'appli", "app info",
-        "informations sur l'application", "mise en veille profonde", "deep sleeping",
-        "arrêter", "stop service", "turn off", "désactiver"
+        "supprimer les données", "vider le stockage", "gérer l'espace", "manage space",
+        "infos sur l'appli", "info appli", "infos appli", "app info", "application info",
+        "informations sur l'application", "informations sur l'appli",
+        "données mobiles", "stockage", "autorisations", "permissions",
+        "ouvrir par défaut", "open by default", "paramètres restreints", "restricted settings",
+        "mise en veille", "veille profonde", "deep sleeping", "sleeping apps",
+        "restreinte", "restricted", "ne pas autoriser", "don't allow", "refuser",
+        "supprimer les autorisations", "remove permissions", "pause app activity",
+        "gérer l'appli si inutilisée", "arrêter", "stop service", "turn off", "désactiver", "disable",
+        "com.blocker.app"
+    )
+
+    // Phrases that prove the user is actively disabling/uninstalling Blocker even if the title scrolled off-screen
+    private val UNCONDITIONAL_BLOCKER_DISABLE_PHRASES = listOf(
+        "la protection blocker est verrouillée",
+        "désactivation de l'administrateur blocker",
+        "com.blocker.app"
+    )
+
+    // Explicit Device Admin deactivation/uninstall prompts (never appear during initial activation)
+    private val DEVICE_ADMIN_DEACTIVATE_PHRASES = listOf(
+        "désactiver cette application d'administration",
+        "désactiver l'application d'administration",
+        "désactiver et désinstaller",
+        "deactivate this device admin",
+        "deactivate & uninstall",
+        "remove active admin"
+    )
+
+    // Initial one-time activation screen (allowed ONLY when no deactivate/uninstall button is shown)
+    private val DEVICE_ADMIN_ACTIVATION_ONLY_PHRASES = listOf(
+        "activer cette appli",
+        "activer cette application d'administration",
+        "activate this device admin"
     )
 
     private val VPN_SETTINGS_TAMPER_KEYWORDS = listOf(
@@ -516,10 +565,14 @@ object ScreenContentClassifier {
         // 1. Play Store & Package Installer Guard: block installing Tor, proxy browsers,
         //    Keiyoushi 18+ / Comick extensions, or uninstalling Blocker
         if (packageName in STORE_AND_INSTALLER_PACKAGES || packageName.contains("packageinstaller")) {
-            // Prevent uninstalling Blocker via PackageInstaller (while still allowing self-updates!)
-            if (isSealed && joined.contains("blocker") &&
-                (joined.contains("désinstaller") || joined.contains("uninstall")) &&
-                !joined.contains("mettre à jour") && !joined.contains("update")
+            // ALWAYS prevent uninstalling Blocker via PackageInstaller (while still allowing self-updates!)
+            val isSelfUpdatePrompt = (joined.contains("mettre à jour") || joined.contains("update")) &&
+                !joined.contains("désinstaller") && !joined.contains("uninstall")
+            if (!isSelfUpdatePrompt &&
+                (joined.contains("blocker") || joined.contains("com.blocker.app")) &&
+                (joined.contains("désinstaller") || joined.contains("uninstall") ||
+                    joined.contains("supprimer") || joined.contains("remove") ||
+                    joined.contains("désactiver"))
             ) {
                 return ScreenBlockMatch(
                     reason = REASON_SETTINGS_TAMPER,
@@ -533,6 +586,7 @@ object ScreenContentClassifier {
             // (so uninstalling Tor, Orbot, or NSFW extensions is never blocked!)
             if (packageName.contains("packageinstaller") &&
                 !joined.contains("blocker") &&
+                !joined.contains("com.blocker.app") &&
                 (joined.contains("désinstaller") || joined.contains("uninstall"))
             ) {
                 return null
@@ -580,13 +634,25 @@ object ScreenContentClassifier {
             return null
         }
 
-        // 2. Android Settings Anti-Tamper Fortress (active once user taps "Sceller" — zero PC required!)
-        if (packageName in SETTINGS_PACKAGES || packageName.contains("settings")) {
-            // Always protect Blocker's own Accessibility toggle once enabled; protect all tamper paths once sealed
-            if (joined.contains("blocker") && BLOCKER_TAMPER_KEYWORDS.any { joined.contains(it) }) {
-                val isAccessibilityPage = joined.contains("accessibilit") ||
-                    joined.contains("utiliser blocker") || joined.contains("use blocker")
-                if (isSealed || isAccessibilityPage) {
+        // 2. Android & Samsung One UI Settings Anti-Uninstall & Anti-Tamper Fortress
+        if (isSettingsPackage(packageName)) {
+            // Allow the initial one-time Device Admin ACTIVATION prompt (never contains deactivate/uninstall)
+            val isDeviceAdminActivationPrompt =
+                DEVICE_ADMIN_ACTIVATION_ONLY_PHRASES.any { joined.contains(it) } &&
+                    !joined.contains("désactiver") &&
+                    !joined.contains("deactivate") &&
+                    !joined.contains("désinstaller") &&
+                    !joined.contains("uninstall") &&
+                    !joined.contains("révoquer") &&
+                    !joined.contains("supprimer")
+
+            if (!isDeviceAdminActivationPrompt) {
+                // ALWAYS block any Blocker uninstall, App Info, Force Stop, Clear Data, Device Admin deactivation,
+                // Accessibility disable, Permission revoke, or Samsung Deep Sleep screen!
+                if (UNCONDITIONAL_BLOCKER_DISABLE_PHRASES.any { joined.contains(it) } ||
+                    DEVICE_ADMIN_DEACTIVATE_PHRASES.any { joined.contains(it) } ||
+                    (joined.contains("blocker") && BLOCKER_TAMPER_KEYWORDS.any { joined.contains(it) })
+                ) {
                     return ScreenBlockMatch(
                         reason = REASON_SETTINGS_TAMPER,
                         detail = "settings-blocker-tamper",

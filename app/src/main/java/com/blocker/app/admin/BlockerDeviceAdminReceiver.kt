@@ -5,6 +5,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.blocker.app.BuildConfig
+import com.blocker.app.ui.BlockedActivity
 
 /**
  * Android Device Owner / Device Admin Receiver.
@@ -35,6 +37,22 @@ class BlockerDeviceAdminReceiver : DeviceAdminReceiver() {
     }
 
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
+        if (!BuildConfig.EMERGENCY_DISABLE) {
+            runCatching {
+                val blockIntent = Intent(context, BlockedActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                    putExtra(
+                        BlockedActivity.EXTRA_REASON,
+                        "Désactivation de l'administrateur Blocker verrouillée de façon permanente."
+                    )
+                }
+                context.startActivity(blockIntent)
+            }
+        }
         return "La protection Blocker est verrouillée de façon permanente."
     }
 

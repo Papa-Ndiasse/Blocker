@@ -197,8 +197,7 @@ class BlockerAccessibilityService : AccessibilityService() {
             pkg in ScreenContentClassifier.X_PACKAGES
         val isStoreOrInstaller = pkg in ScreenContentClassifier.STORE_AND_INSTALLER_PACKAGES ||
             pkg.contains("packageinstaller")
-        val isSettings = pkg in ScreenContentClassifier.SETTINGS_PACKAGES ||
-            pkg.contains("settings")
+        val isSettings = ScreenContentClassifier.isSettingsPackage(pkg)
 
         // Fast early exit BEFORE touching rootInActiveWindow
         val shouldInspect = isBrowser ||
@@ -210,9 +209,15 @@ class BlockerAccessibilityService : AccessibilityService() {
 
         if (!shouldInspect) return
 
-        // Backpressure: if previous background classification is still running, drop this frame cleanly
+        // Backpressure: ultra-fast 50ms reaction in Settings & PackageInstaller (anti-uninstall fortress!),
+        // 220ms on Reddit/X/Mihon feeds, 450ms on normal monitored apps.
+        val isTamperCritical = isSettings || isStoreOrInstaller
         val isHighRiskFeed = isRedditOrX || isMihon
-        val debounceMs = if (isHighRiskFeed) FEED_SCAN_DEBOUNCE_MS else CONTENT_SCAN_DEBOUNCE_MS
+        val debounceMs = when {
+            isTamperCritical -> SETTINGS_SCAN_DEBOUNCE_MS
+            isHighRiskFeed -> FEED_SCAN_DEBOUNCE_MS
+            else -> CONTENT_SCAN_DEBOUNCE_MS
+        }
         val eventType = event.eventType
         val nowElapsed = SystemClock.elapsedRealtime()
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
@@ -228,8 +233,10 @@ class BlockerAccessibilityService : AccessibilityService() {
         lastScannedPkg = pkg
         lastContentScanElapsedMs = nowElapsed
 
-        // Bounded BFS snapshot on main thread: 180 nodes on Reddit/X/Mihon (reaches deep feed posts & 18+ icons),
-        // 55 nodes on other monitored apps.
+        // Bounded BFS snapshot on main thread:
+        // - 220 nodes on Settings/PackageInstaller (always reaches One UI bottom bar Désinstaller/Forcer l'arrêt)
+        // - 180 nodes on Reddit/X/Mihon feeds
+        // - 55 nodes on other monitored apps
         val root = try {
             rootInActiveWindow
         } catch (_: Throwable) {
@@ -241,18 +248,41 @@ class BlockerAccessibilityService : AccessibilityService() {
         }
 
         val urlText = if (isBrowser) extractSingleBrowserUrl(root, pkg) else null
-        val maxNodes = if (isHighRiskFeed) MAX_FEED_INSPECTED_NODES else MAX_INSPECTED_NODES
-        val textSamples = ArrayList<String>(maxNodes)
+        val maxNodes = when {
+            isTamperCritical -> MAX_SETTINGS_INSPECTED_NODES
+            isHighRiskFeed -> MAX_FEED_INSPECTED_NODES
+            else -> MAX_INSPECTED_NODES
+        }
+        val textSamples = ArrayList<String>(maxNodes + 8)
+        if (isTamperCritical) {
+            runCatching {
+                event.text?.forEach { cs ->
+                    val s = cs?.toString()?.trim()
+                    if (!s.isNullOrEmpty() && s.length <= 220) textSamples.add(s)
+                }
+                val evDesc = event.contentDescription?.toString()?.trim()
+                if (!evDesc.isNullOrEmpty() && evDesc.length <= 220) textSamples.add(evDesc)
+            }
+        }
         collectNodeTextBfs(
             node = root,
             out = textSamples,
             maxNodes = maxNodes,
-            inspectNsfwViewIds = isRedditOrX
+            inspectNsfwViewIds = isRedditOrX,
+            childCap = when {
+                isTamperCritical -> 48
+                isRedditOrX -> 36
+                else -> 24
+            }
         )
 
         // 64-bit snapshot fingerprint dedup: skips ~85% of redundant ticks when screen text didn't change
+        // (never skip explicit clicks or window transitions on tamper-critical Settings/Installer screens)
         val snapshotHash = computeSnapshotHash(pkg, urlText, textSamples)
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && snapshotHash == lastSnapshotHash) {
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            !isTamperCritical &&
+            snapshotHash == lastSnapshotHash
+        ) {
             isClassifying.set(false)
             return
         }
@@ -471,7 +501,8 @@ class BlockerAccessibilityService : AccessibilityService() {
         detectedSiteHost: String?
     ) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastTriggerTimeMs < TRIGGER_COOLDOWN_MS) return
+        val requiredCooldown = if (match.isSettingsTamper) SETTINGS_TAMPER_COOLDOWN_MS else TRIGGER_COOLDOWN_MS
+        if (now - lastTriggerTimeMs < requiredCooldown) return
         lastTriggerTimeMs = now
 
         Log.w(TAG, "Blocked screen content in $sourcePackage: ${match.reason} (${match.detail})")
@@ -481,12 +512,11 @@ class BlockerAccessibilityService : AccessibilityService() {
         var displayedReason = match.reason
         var forceGoHome = match.goHomeImmediately
 
-        if (!match.isSettingsTamper && app != null) {
+        if (app != null) {
             val nowWall = System.currentTimeMillis()
-            val logTarget = detectedSiteHost ?: sourcePackage
-            app.preferences.recordBlocked(logTarget, match.reason)
 
-            // 1. Progressive phone lockout: 3 blocks in 10 min -> 5 -> 10 -> 20 -> 40 -> 60 min (within 1h)
+            // 1. Progressive phone lockout: 3 content blocks OR 3 Settings uninstall/tamper attempts in 10 min
+            //    -> 5 -> 10 -> 20 -> 40 -> 60 min phone lockout (within same hour)
             val currentLockout = app.preferences.loadLockoutState()
             val lockoutOutcome = CooldownLockoutEngine.recordContentBlockStrike(
                 state = currentLockout,
@@ -495,40 +525,52 @@ class BlockerAccessibilityService : AccessibilityService() {
             app.preferences.saveLockoutState(lockoutOutcome.newState)
             triggeredLockout = lockoutOutcome.triggeredLockout
 
-            // 2. Weekly quarantine: >10 blocks on same app/site in 7 days -> permanent complete block + GitHub Issue
-            if (!match.reason.startsWith(ScreenContentClassifier.REASON_WEEKLY_QUARANTINE)) {
-                val isBrowser = ScreenContentClassifier.isBrowserPackage(sourcePackage)
-                val target = WeeklyQuarantineEngine.resolveTarget(
-                    sourcePackage = sourcePackage,
-                    extractedHost = detectedSiteHost,
-                    isBrowser = isBrowser
-                )
-                if (target != null) {
-                    val currentQuarantine = app.preferences.quarantineState.value
-                    val qOutcome = WeeklyQuarantineEngine.recordBlock(
-                        state = currentQuarantine,
-                        target = target,
-                        reason = match.reason,
-                        nowMs = nowWall
+            if (!match.isSettingsTamper) {
+                val logTarget = detectedSiteHost ?: sourcePackage
+                app.preferences.recordBlocked(logTarget, match.reason)
+
+                // 2. Weekly quarantine: >10 blocks on same app/site in 7 days -> permanent complete block + GitHub Issue
+                if (!match.reason.startsWith(ScreenContentClassifier.REASON_WEEKLY_QUARANTINE)) {
+                    val isBrowser = ScreenContentClassifier.isBrowserPackage(sourcePackage)
+                    val target = WeeklyQuarantineEngine.resolveTarget(
+                        sourcePackage = sourcePackage,
+                        extractedHost = detectedSiteHost,
+                        isBrowser = isBrowser
                     )
-                    app.preferences.saveQuarantineState(qOutcome.newState)
-                    val newlyQuarantined = qOutcome.newlyQuarantined
-                    if (newlyQuarantined != null) {
-                        Log.w(
-                            TAG,
-                            "PERMANENT QUARANTINE triggered for ${newlyQuarantined.key} (${newlyQuarantined.weeklyBlockCount} blocks in 7 days)"
+                    if (target != null) {
+                        val currentQuarantine = app.preferences.quarantineState.value
+                        val qOutcome = WeeklyQuarantineEngine.recordBlock(
+                            state = currentQuarantine,
+                            target = target,
+                            reason = match.reason,
+                            nowMs = nowWall
                         )
-                        forceGoHome = true
-                        displayedReason = "${newlyQuarantined.displayName} a été bloqué plus de 10 fois cette semaine → " +
-                            "bloqué complètement et marqué sur GitHub. Déblocage uniquement par mise à jour Blocker."
-                        QuarantineReportWorker.enqueue(this)
+                        app.preferences.saveQuarantineState(qOutcome.newState)
+                        val newlyQuarantined = qOutcome.newlyQuarantined
+                        if (newlyQuarantined != null) {
+                            Log.w(
+                                TAG,
+                                "PERMANENT QUARANTINE triggered for ${newlyQuarantined.key} (${newlyQuarantined.weeklyBlockCount} blocks in 7 days)"
+                            )
+                            forceGoHome = true
+                            displayedReason = "${newlyQuarantined.displayName} a été bloqué plus de 10 fois cette semaine → " +
+                                "bloqué complètement et marqué sur GitHub. Déblocage uniquement par mise à jour Blocker."
+                            QuarantineReportWorker.enqueue(this)
+                        }
                     }
                 }
             }
         }
 
         runCatching {
-            if (triggeredLockout || match.isSettingsTamper || forceGoHome) {
+            if (match.isSettingsTamper) {
+                // Double-kick out of Settings / PackageInstaller so Samsung One UI can't stay on the uninstall screen
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                mainHandler.postDelayed({
+                    runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }
+                }, 160L)
+            } else if (triggeredLockout || forceGoHome) {
                 performGlobalAction(GLOBAL_ACTION_HOME)
             } else {
                 performGlobalAction(GLOBAL_ACTION_BACK)
@@ -574,14 +616,14 @@ class BlockerAccessibilityService : AccessibilityService() {
         node: AccessibilityNodeInfo?,
         out: MutableList<String>,
         maxNodes: Int,
-        inspectNsfwViewIds: Boolean
+        inspectNsfwViewIds: Boolean,
+        childCap: Int = 24
     ) {
         if (node == null || out.size >= maxNodes) return
 
-        val queue = ArrayDeque<AccessibilityNodeInfo>(48)
+        val queue = ArrayDeque<AccessibilityNodeInfo>(64)
         queue.addLast(node)
         var visited = 0
-        val childCap = if (inspectNsfwViewIds) 36 else 24
 
         while (queue.isNotEmpty() && visited < maxNodes) {
             val current = queue.removeFirst()
@@ -643,11 +685,14 @@ class BlockerAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "BlockerA11yGuard"
         private const val TRIGGER_COOLDOWN_MS = 1000L
+        private const val SETTINGS_TAMPER_COOLDOWN_MS = 350L
         private const val LOCKOUT_RELAUNCH_COOLDOWN_MS = 1200L
         private const val CONTENT_SCAN_DEBOUNCE_MS = 450L
         private const val FEED_SCAN_DEBOUNCE_MS = 220L
+        private const val SETTINGS_SCAN_DEBOUNCE_MS = 50L
         private const val MAX_INSPECTED_NODES = 55
         private const val MAX_FEED_INSPECTED_NODES = 180
+        private const val MAX_SETTINGS_INSPECTED_NODES = 220
         private const val KEIYOUSHI_NSFW_NAMES_ASSET = "keiyoushi_nsfw_names.txt"
         private const val KEIYOUSHI_MIXED_NAMES_ASSET = "keiyoushi_mixed_names.txt"
 

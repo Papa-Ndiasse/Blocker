@@ -362,13 +362,79 @@ class ScreenContentClassifierTest {
                 isSealed = true
             )
         )
-        // Uninstalling Blocker MUST remain blocked once sealed
+        // Uninstalling Blocker MUST remain blocked even before sealing
         val blockerUninstall = ScreenContentClassifier.classifyAppText(
             "com.samsung.android.packageinstaller",
             listOf("Blocker", "Voulez-vous désinstaller cette application ?", "OK"),
-            isSealed = true
+            isSealed = false
         )
         assertNotNull(blockerUninstall)
         assertTrue(blockerUninstall!!.isSettingsTamper)
+
+        // Updating Blocker MUST still be allowed
+        assertNull(
+            ScreenContentClassifier.classifyAppText(
+                "com.samsung.android.packageinstaller",
+                listOf("Blocker", "Voulez-vous mettre à jour cette application ?", "Mettre à jour"),
+                isSealed = true
+            )
+        )
+    }
+
+    @Test
+    fun amplifiedSettingsAntiUninstallBlocksAllTamperPathsButAllowsSetupAndOtherApps() {
+        // 1. Samsung One UI App Info for Blocker is blocked even before sealing
+        val oneUiAppInfo = ScreenContentClassifier.classifyAppText(
+            "com.android.settings",
+            listOf("Infos sur l'appli", "Blocker", "Notifications", "Autorisations", "Stockage", "Batterie"),
+            isSealed = false
+        )
+        assertNotNull(oneUiAppInfo)
+        assertTrue(oneUiAppInfo!!.isSettingsTamper)
+
+        // 2. Device Admin deactivation prompt is blocked even if title scrolled off-screen
+        val deactivateAdmin = ScreenContentClassifier.classifyAppText(
+            "com.android.settings",
+            listOf("Désactiver cette application d'administration", "Annuler", "Désactiver"),
+            isSealed = false
+        )
+        assertNotNull(deactivateAdmin)
+        assertTrue(deactivateAdmin!!.isSettingsTamper)
+
+        // 3. PermissionController revoking Blocker permissions is blocked
+        val permRevoke = ScreenContentClassifier.classifyAppText(
+            "com.google.android.permissioncontroller",
+            listOf("Blocker", "Autorisations", "Ne pas autoriser"),
+            isSealed = false
+        )
+        assertNotNull(permRevoke)
+        assertTrue(permRevoke!!.isSettingsTamper)
+
+        // 4. Samsung Device Care putting Blocker to deep sleep is blocked
+        val deviceCare = ScreenContentClassifier.classifyAppText(
+            "com.samsung.android.lool",
+            listOf("Maintenance de l'appareil", "Blocker", "Mise en veille profonde"),
+            isSealed = false
+        )
+        assertNotNull(deviceCare)
+        assertTrue(deviceCare!!.isSettingsTamper)
+
+        // 5. Initial one-time Device Admin ACTIVATION screen MUST remain allowed
+        assertNull(
+            ScreenContentClassifier.classifyAppText(
+                "com.android.settings",
+                listOf("Blocker", "Activer cette application d'administration", "Activer", "Annuler"),
+                isSealed = false
+            )
+        )
+
+        // 6. Browsing the normal A-Z Settings -> Applications list (to manage other apps) must NOT false-positive
+        assertNull(
+            ScreenContentClassifier.classifyAppText(
+                "com.android.settings",
+                listOf("Applications", "Vos applications (142)", "Android Auto", "Blocker", "Calculatrice", "Calendrier"),
+                isSealed = true
+            )
+        )
     }
 }

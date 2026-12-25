@@ -258,6 +258,16 @@ class BlockerPreferences(context: Context) {
             .apply()
     }
 
+    @Synchronized
+    fun clearLockoutState() {
+        prefs.edit()
+            .putLong(KEY_LOCKOUT_UNTIL_MS, 0L)
+            .putLong(KEY_LAST_LOCKOUT_END_MS, 0L)
+            .putInt(KEY_LOCKOUT_LEVEL, 0)
+            .putString(KEY_LOCKOUT_STRIKES, "")
+            .apply()
+    }
+
     private fun loadQuarantineStateInternal(): com.blocker.app.guard.WeeklyQuarantineState {
         val raw = prefs.getString(KEY_WEEKLY_QUARANTINE_JSON, "")
         val parsed = com.blocker.app.guard.WeeklyQuarantineEngine.deserialize(raw)

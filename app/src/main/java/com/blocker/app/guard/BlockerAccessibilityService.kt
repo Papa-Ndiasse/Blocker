@@ -129,16 +129,6 @@ class BlockerAccessibilityService : AccessibilityService() {
 
         val app = application as? BlockerApp ?: return
 
-        // 0a. Active progressive phone lockout enforcement (blocks ALL apps except Phone/Emergency/SystemUI/AOD)
-        val nowWall = System.currentTimeMillis()
-        val lockoutState = app.preferences.loadLockoutState()
-        if (CooldownLockoutEngine.isLockoutActive(lockoutState, nowWall)) {
-            if (pkg !in EMERGENCY_AND_SYSTEM_ALLOWED_DURING_LOCKOUT && !LockoutActivity.isVisible) {
-                launchLockoutOverlaySafely()
-            }
-            return
-        }
-
         // Never inspect SystemUI, One UI Home, Keyboard, or immune everyday apps (Discord, TikTok, Snapchat, Instagram, YouTube, WhatsApp)
         if (pkg in IGNORED_SYSTEM_PACKAGES || pkg in ScreenContentClassifier.IMMUNE_PACKAGES) return
 
@@ -508,55 +498,41 @@ class BlockerAccessibilityService : AccessibilityService() {
         Log.w(TAG, "Blocked screen content in $sourcePackage: ${match.reason} (${match.detail})")
 
         val app = application as? BlockerApp
-        var triggeredLockout = false
         var displayedReason = match.reason
         var forceGoHome = match.goHomeImmediately
 
-        if (app != null) {
+        if (app != null && !match.isSettingsTamper) {
             val nowWall = System.currentTimeMillis()
+            val logTarget = detectedSiteHost ?: sourcePackage
+            app.preferences.recordBlocked(logTarget, match.reason)
 
-            // 1. Progressive phone lockout: 3 content blocks OR 3 Settings uninstall/tamper attempts in 10 min
-            //    -> 5 -> 10 -> 20 -> 40 -> 60 min phone lockout (within same hour)
-            val currentLockout = app.preferences.loadLockoutState()
-            val lockoutOutcome = CooldownLockoutEngine.recordContentBlockStrike(
-                state = currentLockout,
-                nowMs = nowWall
-            )
-            app.preferences.saveLockoutState(lockoutOutcome.newState)
-            triggeredLockout = lockoutOutcome.triggeredLockout
-
-            if (!match.isSettingsTamper) {
-                val logTarget = detectedSiteHost ?: sourcePackage
-                app.preferences.recordBlocked(logTarget, match.reason)
-
-                // 2. Weekly quarantine: >10 blocks on same app/site in 7 days -> permanent complete block + GitHub Issue
-                if (!match.reason.startsWith(ScreenContentClassifier.REASON_WEEKLY_QUARANTINE)) {
-                    val isBrowser = ScreenContentClassifier.isBrowserPackage(sourcePackage)
-                    val target = WeeklyQuarantineEngine.resolveTarget(
-                        sourcePackage = sourcePackage,
-                        extractedHost = detectedSiteHost,
-                        isBrowser = isBrowser
+            // Weekly quarantine: >10 blocks on same app/site in 7 days -> permanent complete block + GitHub Issue
+            if (!match.reason.startsWith(ScreenContentClassifier.REASON_WEEKLY_QUARANTINE)) {
+                val isBrowser = ScreenContentClassifier.isBrowserPackage(sourcePackage)
+                val target = WeeklyQuarantineEngine.resolveTarget(
+                    sourcePackage = sourcePackage,
+                    extractedHost = detectedSiteHost,
+                    isBrowser = isBrowser
+                )
+                if (target != null) {
+                    val currentQuarantine = app.preferences.quarantineState.value
+                    val qOutcome = WeeklyQuarantineEngine.recordBlock(
+                        state = currentQuarantine,
+                        target = target,
+                        reason = match.reason,
+                        nowMs = nowWall
                     )
-                    if (target != null) {
-                        val currentQuarantine = app.preferences.quarantineState.value
-                        val qOutcome = WeeklyQuarantineEngine.recordBlock(
-                            state = currentQuarantine,
-                            target = target,
-                            reason = match.reason,
-                            nowMs = nowWall
+                    app.preferences.saveQuarantineState(qOutcome.newState)
+                    val newlyQuarantined = qOutcome.newlyQuarantined
+                    if (newlyQuarantined != null) {
+                        Log.w(
+                            TAG,
+                            "PERMANENT QUARANTINE triggered for ${newlyQuarantined.key} (${newlyQuarantined.weeklyBlockCount} blocks in 7 days)"
                         )
-                        app.preferences.saveQuarantineState(qOutcome.newState)
-                        val newlyQuarantined = qOutcome.newlyQuarantined
-                        if (newlyQuarantined != null) {
-                            Log.w(
-                                TAG,
-                                "PERMANENT QUARANTINE triggered for ${newlyQuarantined.key} (${newlyQuarantined.weeklyBlockCount} blocks in 7 days)"
-                            )
-                            forceGoHome = true
-                            displayedReason = "${newlyQuarantined.displayName} a été bloqué plus de 10 fois cette semaine → " +
-                                "bloqué complètement et marqué sur GitHub. Déblocage uniquement par mise à jour Blocker."
-                            QuarantineReportWorker.enqueue(this)
-                        }
+                        forceGoHome = true
+                        displayedReason = "${newlyQuarantined.displayName} a été bloqué plus de 10 fois cette semaine → " +
+                            "bloqué complètement et marqué sur GitHub. Déblocage uniquement par mise à jour Blocker."
+                        QuarantineReportWorker.enqueue(this)
                     }
                 }
             }
@@ -570,17 +546,11 @@ class BlockerAccessibilityService : AccessibilityService() {
                 mainHandler.postDelayed({
                     runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }
                 }, 160L)
-            } else if (triggeredLockout || forceGoHome) {
+            } else if (forceGoHome) {
                 performGlobalAction(GLOBAL_ACTION_HOME)
             } else {
                 performGlobalAction(GLOBAL_ACTION_BACK)
             }
-        }
-
-        if (triggeredLockout) {
-            lastLockoutLaunchElapsedMs = 0L
-            launchLockoutOverlaySafely()
-            return
         }
 
         try {

@@ -44,6 +44,9 @@ class BlockerApp : Application() {
             return
         }
 
+        // Progressive phone lockout ("pause forcée") disabled per user request — clear any leftover timer
+        preferences.clearLockoutState()
+
         // Load seed + cached binary blocklist hashes (~40ms) asynchronously at startup
         appScope.launch(Dispatchers.Default) {
             reloadFilterEngine()

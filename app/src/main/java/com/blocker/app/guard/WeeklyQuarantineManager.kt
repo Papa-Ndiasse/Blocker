@@ -294,7 +294,8 @@ object WeeklyQuarantineEngine {
         target: QuarantineTarget,
         reason: String,
         nowMs: Long,
-        unblockGrantsMs: Map<String, Long> = COMPILED_UNBLOCK_GRANTS_MS
+        unblockGrantsMs: Map<String, Long> = COMPILED_UNBLOCK_GRANTS_MS,
+        maxBlocksBeforeQuarantine: Int = MAX_BLOCKS_BEFORE_QUARANTINE
     ): QuarantineStrikeOutcome {
         val cleaned = applyUnblockGrants(state, unblockGrantsMs)
 
@@ -327,8 +328,8 @@ object WeeklyQuarantineEngine {
             currentForTarget + nowMs
         }
 
-        // Trigger permanent quarantine strictly when blocked MORE than 10 times in 7 days (11th block)
-        if (updatedForTarget.size > MAX_BLOCKS_BEFORE_QUARANTINE) {
+        // Trigger permanent quarantine strictly when blocked MORE than limit in 7 days (default: 11th block)
+        if (updatedForTarget.size > maxBlocksBeforeQuarantine.coerceAtLeast(1)) {
             val entry = QuarantinedEntry(
                 key = target.key,
                 kind = target.kind,

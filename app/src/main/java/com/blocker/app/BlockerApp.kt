@@ -44,8 +44,10 @@ class BlockerApp : Application() {
             return
         }
 
-        // Progressive phone lockout ("pause forcée") disabled per user request — clear any leftover timer
-        preferences.clearLockoutState()
+        // Clear any leftover lockout timer if progressive lockout is disabled in remote config
+        if (!preferences.remoteConfig.value.enableProgressiveLockout) {
+            preferences.clearLockoutState()
+        }
 
         // Load seed + cached binary blocklist hashes (~40ms) asynchronously at startup
         appScope.launch(Dispatchers.Default) {
@@ -72,6 +74,8 @@ class BlockerApp : Application() {
             }
             BlocklistSyncWorker.scheduleDaily(this)
             SelfUpdateWorker.scheduleHourly(this)
+            com.blocker.app.updater.RemoteConfigSyncWorker.schedulePeriodic(this)
+            com.blocker.app.updater.RemoteConfigSyncWorker.triggerImmediate(this)
             if (isOwner) {
                 ProtectionWatchdogWorker.schedule(this)
             } else {
@@ -100,11 +104,12 @@ class BlockerApp : Application() {
 
     fun reloadFilterEngine() {
         val adultHashes = blocklistRepository.loadActiveHashes()
-        filterEngine.updateAdultBlocklistHashes(adultHashes)
-        filterEngine.updateCustomBlocklist(preferences.customDomains.value)
+        val remote = preferences.remoteConfig.value
         val flags = preferences.hardening.value
-        filterEngine.blockRedditEntirely = flags.lockRedditEntirely
-        filterEngine.blockXEntirely = flags.lockXEntirely
+        filterEngine.updateAdultBlocklistHashes(adultHashes)
+        filterEngine.updateCustomBlocklist(preferences.customDomains.value + remote.forceBlockDomains)
+        filterEngine.blockRedditEntirely = flags.lockRedditEntirely || remote.lockRedditEntirely
+        filterEngine.blockXEntirely = flags.lockXEntirely || remote.lockXEntirely
         engineLoaded.set(true)
     }
 }

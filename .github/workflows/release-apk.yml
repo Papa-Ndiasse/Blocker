@@ -3,6 +3,8 @@ name: Build & Publish Auto-Update APK
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'blocker_remote_config.json'
   workflow_dispatch:
     inputs:
       emergency_disable:

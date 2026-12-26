@@ -128,22 +128,40 @@ class BlockerAccessibilityService : AccessibilityService() {
         if (pkg == packageName) return
 
         val app = application as? BlockerApp ?: return
+        val remote = app.preferences.remoteConfig.value
 
-        // Never inspect SystemUI, One UI Home, Keyboard, or immune everyday apps (Discord, TikTok, Snapchat, Instagram, YouTube, WhatsApp)
-        if (pkg in IGNORED_SYSTEM_PACKAGES || pkg in ScreenContentClassifier.IMMUNE_PACKAGES) return
+        // 0a. Optional progressive phone lockout (remotely controlled by enableProgressiveLockout in GitHub config)
+        if (remote.enableProgressiveLockout) {
+            val nowWall = System.currentTimeMillis()
+            val lockoutState = app.preferences.loadLockoutState()
+            if (CooldownLockoutEngine.isLockoutActive(lockoutState, nowWall)) {
+                if (pkg !in EMERGENCY_AND_SYSTEM_ALLOWED_DURING_LOCKOUT && !LockoutActivity.isVisible) {
+                    launchLockoutOverlaySafely()
+                }
+                return
+            }
+        }
+
+        // Never inspect SystemUI, One UI Home, Keyboard, or immune apps (built-in + remote extraImmunePackages)
+        val pkgLower = pkg.lowercase()
+        if (pkg in IGNORED_SYSTEM_PACKAGES ||
+            pkg in ScreenContentClassifier.IMMUNE_PACKAGES ||
+            pkgLower in remote.extraImmunePackages
+        ) {
+            return
+        }
 
         val flags = app.preferences.hardening.value
         val isSealed = flags.sealPermanentProtection
         val lockMixedMihon = flags.lockMihonMixedExtensions
+        val unblockGrants = app.preferences.effectiveUnblockGrantsMs()
 
-        // 0b. Instant 0ms block on permanently quarantined apps (>10 blocks within the same week)
-        val quarantineState = app.preferences.quarantineState.value
-        val quarantinedApp = WeeklyQuarantineEngine.findQuarantinedApp(quarantineState, pkg)
-        if (quarantinedApp != null) {
+        // 0b. Instant 0ms block on remotely force-blocked apps (from blocker_remote_config.json)
+        if (pkgLower in remote.forceBlockPackages) {
             triggerBlockOnMain(
                 match = ScreenBlockMatch(
-                    reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${quarantinedApp.displayName} — déblocage uniquement par mise à jour Blocker",
-                    detail = quarantinedApp.key,
+                    reason = "Application bloquée via config GitHub",
+                    detail = pkg,
                     goHomeImmediately = true
                 ),
                 sourcePackage = pkg,
@@ -152,11 +170,29 @@ class BlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 0c. Instant 0ms block on launching Tor, proxy browsers, Secure Folder (if latched), or locked Reddit/X
+        // 0c. Instant 0ms block on permanently quarantined apps (>10 blocks within the same week)
+        if (remote.enableWeeklyQuarantine) {
+            val quarantineState = app.preferences.quarantineState.value
+            val quarantinedApp = WeeklyQuarantineEngine.findQuarantinedApp(quarantineState, pkg, unblockGrants)
+            if (quarantinedApp != null) {
+                triggerBlockOnMain(
+                    match = ScreenBlockMatch(
+                        reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${quarantinedApp.displayName} — déblocage uniquement via GitHub",
+                        detail = quarantinedApp.key,
+                        goHomeImmediately = true
+                    ),
+                    sourcePackage = pkg,
+                    detectedSiteHost = null
+                )
+                return
+            }
+        }
+
+        // 0d. Instant 0ms block on launching Tor, proxy browsers, Secure Folder (if latched), or locked Reddit/X
         val launchMatch = ScreenContentClassifier.classifyLaunchedPackage(
             packageName = pkg,
-            lockRedditEntirely = flags.lockRedditEntirely,
-            lockXEntirely = flags.lockXEntirely,
+            lockRedditEntirely = flags.lockRedditEntirely || remote.lockRedditEntirely,
+            lockXEntirely = flags.lockXEntirely || remote.lockXEntirely,
             lockSamsungSecureFolder = flags.lockSamsungSecureFolder
         )
         if (launchMatch != null) {
@@ -344,30 +380,51 @@ class BlockerAccessibilityService : AccessibilityService() {
         urlText: String?,
         textSamples: List<String>
     ): ScreenBlockMatch? {
+        val remote = app.preferences.remoteConfig.value
+        val unblockGrants = app.preferences.effectiveUnblockGrantsMs()
         val quarantineState = app.preferences.quarantineState.value
 
-        // 1. Browser URL bar check (instant quarantined-site check + domain hash + URL keyword match)
+        // 1. Browser URL bar check (remote immune/force-block + quarantined-site + domain hash + URL keyword)
         if (isBrowser && !urlText.isNullOrBlank()) {
             if (ScreenContentClassifier.isImmuneUrl(urlText) ||
-                ScreenContentClassifier.isImmuneText(urlText.lowercase())
+                ScreenContentClassifier.isImmuneText(urlText.lowercase()) ||
+                remote.isDomainRemotelyImmune(urlText)
             ) {
                 return null
             }
-            WeeklyQuarantineEngine.findQuarantinedSite(quarantineState, urlText)?.let { q ->
+            remote.isDomainRemotelyForceBlocked(urlText)?.let { blockedDomain ->
                 return ScreenBlockMatch(
-                    reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${q.displayName} — déblocage uniquement par mise à jour Blocker",
-                    detail = q.key,
+                    reason = "Site bloqué via config GitHub : $blockedDomain",
+                    detail = blockedDomain,
                     goHomeImmediately = true
                 )
             }
-            for (host in ScreenContentClassifier.extractDomainsFromText(urlText)) {
-                if (ScreenContentClassifier.isImmuneUrl(host)) return null
-                WeeklyQuarantineEngine.findQuarantinedSite(quarantineState, host)?.let { q ->
+            if (remote.enableWeeklyQuarantine) {
+                WeeklyQuarantineEngine.findQuarantinedSite(quarantineState, urlText, unblockGrants)?.let { q ->
                     return ScreenBlockMatch(
-                        reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${q.displayName} — déblocage uniquement par mise à jour Blocker",
+                        reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${q.displayName} — déblocage uniquement via GitHub",
                         detail = q.key,
                         goHomeImmediately = true
                     )
+                }
+            }
+            for (host in ScreenContentClassifier.extractDomainsFromText(urlText)) {
+                if (ScreenContentClassifier.isImmuneUrl(host) || remote.isDomainRemotelyImmune(host)) return null
+                remote.isDomainRemotelyForceBlocked(host)?.let { blockedDomain ->
+                    return ScreenBlockMatch(
+                        reason = "Site bloqué via config GitHub : $blockedDomain",
+                        detail = blockedDomain,
+                        goHomeImmediately = true
+                    )
+                }
+                if (remote.enableWeeklyQuarantine) {
+                    WeeklyQuarantineEngine.findQuarantinedSite(quarantineState, host, unblockGrants)?.let { q ->
+                        return ScreenBlockMatch(
+                            reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${q.displayName} — déblocage uniquement via GitHub",
+                            detail = q.key,
+                            goHomeImmediately = true
+                        )
+                    }
                 }
                 val decision = app.filterEngine.evaluate(host)
                 if (decision is FilterDecision.Block) {
@@ -387,13 +444,22 @@ class BlockerAccessibilityService : AccessibilityService() {
                 for (sample in textSamples) {
                     if (!sample.contains('.')) continue
                     for (host in ScreenContentClassifier.extractDomainsFromText(sample)) {
-                        if (ScreenContentClassifier.isImmuneUrl(host)) continue
-                        WeeklyQuarantineEngine.findQuarantinedSite(quarantineState, host)?.let { q ->
+                        if (ScreenContentClassifier.isImmuneUrl(host) || remote.isDomainRemotelyImmune(host)) continue
+                        remote.isDomainRemotelyForceBlocked(host)?.let { blockedDomain ->
                             return ScreenBlockMatch(
-                                reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${q.displayName} — déblocage uniquement par mise à jour Blocker",
-                                detail = q.key,
+                                reason = "Site bloqué via config GitHub : $blockedDomain",
+                                detail = blockedDomain,
                                 goHomeImmediately = true
                             )
+                        }
+                        if (remote.enableWeeklyQuarantine) {
+                            WeeklyQuarantineEngine.findQuarantinedSite(quarantineState, host, unblockGrants)?.let { q ->
+                                return ScreenBlockMatch(
+                                    reason = "${ScreenContentClassifier.REASON_WEEKLY_QUARANTINE} : ${q.displayName} — déblocage uniquement via GitHub",
+                                    detail = q.key,
+                                    goHomeImmediately = true
+                                )
+                            }
                         }
                         val decision = app.filterEngine.evaluate(host)
                         if (decision is FilterDecision.Block) {
@@ -423,12 +489,16 @@ class BlockerAccessibilityService : AccessibilityService() {
             emptySet()
         }
 
-        return ScreenContentClassifier.classifyAppText(
+        val textMatch = ScreenContentClassifier.classifyAppText(
             packageName = pkg,
             textSamples = textSamples,
             isSealed = isSealed,
             blockedKeiyoushiNames = activeKeiyoushiNames
         )
+        if (textMatch != null && textMatch.isSettingsTamper && !remote.enableSettingsAntiTamper) {
+            return null
+        }
+        return textMatch
     }
 
     override fun onInterrupt() {
@@ -498,41 +568,61 @@ class BlockerAccessibilityService : AccessibilityService() {
         Log.w(TAG, "Blocked screen content in $sourcePackage: ${match.reason} (${match.detail})")
 
         val app = application as? BlockerApp
+        var triggeredLockout = false
         var displayedReason = match.reason
         var forceGoHome = match.goHomeImmediately
 
-        if (app != null && !match.isSettingsTamper) {
+        if (app != null) {
+            val remote = app.preferences.remoteConfig.value
             val nowWall = System.currentTimeMillis()
-            val logTarget = detectedSiteHost ?: sourcePackage
-            app.preferences.recordBlocked(logTarget, match.reason)
 
-            // Weekly quarantine: >10 blocks on same app/site in 7 days -> permanent complete block + GitHub Issue
-            if (!match.reason.startsWith(ScreenContentClassifier.REASON_WEEKLY_QUARANTINE)) {
-                val isBrowser = ScreenContentClassifier.isBrowserPackage(sourcePackage)
-                val target = WeeklyQuarantineEngine.resolveTarget(
-                    sourcePackage = sourcePackage,
-                    extractedHost = detectedSiteHost,
-                    isBrowser = isBrowser
+            // Optional progressive phone lockout (controlled remotely via blocker_remote_config.json)
+            if (remote.enableProgressiveLockout) {
+                val currentLockout = app.preferences.loadLockoutState()
+                val lockoutOutcome = CooldownLockoutEngine.recordContentBlockStrike(
+                    state = currentLockout,
+                    nowMs = nowWall
                 )
-                if (target != null) {
-                    val currentQuarantine = app.preferences.quarantineState.value
-                    val qOutcome = WeeklyQuarantineEngine.recordBlock(
-                        state = currentQuarantine,
-                        target = target,
-                        reason = match.reason,
-                        nowMs = nowWall
+                app.preferences.saveLockoutState(lockoutOutcome.newState)
+                triggeredLockout = lockoutOutcome.triggeredLockout
+            }
+
+            if (!match.isSettingsTamper) {
+                val logTarget = detectedSiteHost ?: sourcePackage
+                app.preferences.recordBlocked(logTarget, match.reason)
+
+                // Weekly quarantine: >limit blocks on same app/site in 7 days -> permanent block + GitHub Issue
+                if (remote.enableWeeklyQuarantine &&
+                    !match.reason.startsWith(ScreenContentClassifier.REASON_WEEKLY_QUARANTINE)
+                ) {
+                    val isBrowser = ScreenContentClassifier.isBrowserPackage(sourcePackage)
+                    val target = WeeklyQuarantineEngine.resolveTarget(
+                        sourcePackage = sourcePackage,
+                        extractedHost = detectedSiteHost,
+                        isBrowser = isBrowser
                     )
-                    app.preferences.saveQuarantineState(qOutcome.newState)
-                    val newlyQuarantined = qOutcome.newlyQuarantined
-                    if (newlyQuarantined != null) {
-                        Log.w(
-                            TAG,
-                            "PERMANENT QUARANTINE triggered for ${newlyQuarantined.key} (${newlyQuarantined.weeklyBlockCount} blocks in 7 days)"
+                    if (target != null) {
+                        val currentQuarantine = app.preferences.quarantineState.value
+                        val qOutcome = WeeklyQuarantineEngine.recordBlock(
+                            state = currentQuarantine,
+                            target = target,
+                            reason = match.reason,
+                            nowMs = nowWall,
+                            unblockGrantsMs = app.preferences.effectiveUnblockGrantsMs(),
+                            maxBlocksBeforeQuarantine = remote.weeklyQuarantineLimit
                         )
-                        forceGoHome = true
-                        displayedReason = "${newlyQuarantined.displayName} a été bloqué plus de 10 fois cette semaine → " +
-                            "bloqué complètement et marqué sur GitHub. Déblocage uniquement par mise à jour Blocker."
-                        QuarantineReportWorker.enqueue(this)
+                        app.preferences.saveQuarantineState(qOutcome.newState)
+                        val newlyQuarantined = qOutcome.newlyQuarantined
+                        if (newlyQuarantined != null) {
+                            Log.w(
+                                TAG,
+                                "PERMANENT QUARANTINE triggered for ${newlyQuarantined.key} (${newlyQuarantined.weeklyBlockCount} blocks in 7 days)"
+                            )
+                            forceGoHome = true
+                            displayedReason = "${newlyQuarantined.displayName} a été bloqué plus de ${remote.weeklyQuarantineLimit} fois cette semaine → " +
+                                "bloqué complètement et marqué sur GitHub. Déblocage uniquement via GitHub."
+                            QuarantineReportWorker.enqueue(this)
+                        }
                     }
                 }
             }
@@ -546,11 +636,17 @@ class BlockerAccessibilityService : AccessibilityService() {
                 mainHandler.postDelayed({
                     runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }
                 }, 160L)
-            } else if (forceGoHome) {
+            } else if (triggeredLockout || forceGoHome) {
                 performGlobalAction(GLOBAL_ACTION_HOME)
             } else {
                 performGlobalAction(GLOBAL_ACTION_BACK)
             }
+        }
+
+        if (triggeredLockout) {
+            lastLockoutLaunchElapsedMs = 0L
+            launchLockoutOverlaySafely()
+            return
         }
 
         try {

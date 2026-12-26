@@ -8,11 +8,15 @@ import com.blocker.app.admin.DeviceOwnerController
 import com.blocker.app.admin.ProtectionStatus
 import com.blocker.app.data.BlockedEvent
 import com.blocker.app.data.HardeningFlags
+import com.blocker.app.data.RemoteConfig
 import com.blocker.app.guard.WeeklyQuarantineState
 import com.blocker.app.updater.GitHubAutoUpdater
 import com.blocker.app.updater.GitHubQuarantineReporter
 import com.blocker.app.updater.GitHubQuarantineSyncResult
+import com.blocker.app.updater.GitHubRemoteConfigFetcher
 import com.blocker.app.updater.QuarantineReportWorker
+import com.blocker.app.updater.RemoteConfigSyncResult
+import com.blocker.app.updater.RemoteConfigSyncWorker
 import com.blocker.app.updater.UpdateCheckResult
 import com.blocker.app.vpn.BlockerVpnService
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +43,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val controller = DeviceOwnerController(application)
     private val updater = GitHubAutoUpdater(application, app.preferences)
     private val quarantineReporter = GitHubQuarantineReporter(app.preferences)
+    private val remoteConfigFetcher = GitHubRemoteConfigFetcher(app.preferences) {
+        app.reloadFilterEngine()
+    }
 
     val vpnRunning: StateFlow<Boolean> = BlockerVpnService.isRunning
     val totalBlocked: StateFlow<Long> = app.preferences.totalBlocked
@@ -51,6 +58,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val hardening: StateFlow<HardeningFlags> = app.preferences.hardening
     val recentEvents: StateFlow<List<BlockedEvent>> = app.preferences.recentEvents
     val quarantineState: StateFlow<WeeklyQuarantineState> = app.preferences.quarantineState
+    val remoteConfig: StateFlow<RemoteConfig> = app.preferences.remoteConfig
+    val lastRemoteConfigSyncMs: StateFlow<Long> = app.preferences.lastRemoteConfigSyncMs
 
     private val _protectionStatus = MutableStateFlow(controller.getProtectionStatus())
     val protectionStatus: StateFlow<ProtectionStatus> = _protectionStatus.asStateFlow()
@@ -63,6 +72,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isSyncingQuarantine = MutableStateFlow(false)
     val isSyncingQuarantine: StateFlow<Boolean> = _isSyncingQuarantine.asStateFlow()
+
+    private val _isSyncingRemoteConfig = MutableStateFlow(false)
+    val isSyncingRemoteConfig: StateFlow<Boolean> = _isSyncingRemoteConfig.asStateFlow()
 
     private val _installedTorPackages = MutableStateFlow(scanInstalledTorPackages())
     val installedTorPackages: StateFlow<List<String>> = _installedTorPackages.asStateFlow()
@@ -265,12 +277,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun syncRemoteConfigNow() {
+        if (_isSyncingRemoteConfig.value) return
+        viewModelScope.launch {
+            _isSyncingRemoteConfig.value = true
+            _statusBanner.value = null
+            when (val res = remoteConfigFetcher.fetchAndApply(forceFresh = true)) {
+                is RemoteConfigSyncResult.Updated -> {
+                    _statusBanner.value = "Config GitHub appliquée immédiatement (sans recompiler)."
+                }
+                is RemoteConfigSyncResult.UpToDate -> {
+                    _statusBanner.value = "Config GitHub déjà à jour."
+                }
+                is RemoteConfigSyncResult.MissingToken -> {
+                    _statusBanner.value =
+                        "Configurez votre token GitHub (Contents: Read-only) pour lire blocker_remote_config.json."
+                }
+                is RemoteConfigSyncResult.Error -> {
+                    _statusBanner.value = "Erreur config GitHub : ${res.message}"
+                }
+            }
+            _isSyncingRemoteConfig.value = false
+        }
+    }
+
     fun saveGithubToken(token: String) {
         app.preferences.saveGithubUpdateToken(token)
+        RemoteConfigSyncWorker.triggerImmediate(app)
         if (app.preferences.quarantineState.value.hasUnreportedEntries()) {
             QuarantineReportWorker.enqueue(app)
         }
-        _statusBanner.value = "Token GitHub enregistré (MAJ + marquage quarantaine sur GitHub)."
+        _statusBanner.value = "Token GitHub enregistré (config distante + MAJ + quarantaine)."
     }
 
     fun clearBanner() {

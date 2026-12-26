@@ -68,6 +68,12 @@ class BlockerPreferences(context: Context) {
     private val _recentEvents = MutableStateFlow<List<BlockedEvent>>(emptyList())
     val recentEvents: StateFlow<List<BlockedEvent>> = _recentEvents.asStateFlow()
 
+    private val _remoteConfig = MutableStateFlow(loadRemoteConfigInternal())
+    val remoteConfig: StateFlow<RemoteConfig> = _remoteConfig.asStateFlow()
+
+    private val _lastRemoteConfigSyncMs = MutableStateFlow(prefs.getLong(KEY_REMOTE_CONFIG_SYNC_MS, 0L))
+    val lastRemoteConfigSyncMs: StateFlow<Long> = _lastRemoteConfigSyncMs.asStateFlow()
+
     private val _quarantineState = MutableStateFlow(loadQuarantineStateInternal())
     val quarantineState: StateFlow<com.blocker.app.guard.WeeklyQuarantineState> = _quarantineState.asStateFlow()
 
@@ -268,10 +274,68 @@ class BlockerPreferences(context: Context) {
             .apply()
     }
 
+    private fun loadRemoteConfigInternal(): RemoteConfig {
+        val raw = prefs.getString(KEY_REMOTE_CONFIG_JSON, "")
+        return RemoteConfig.parseJson(raw) ?: RemoteConfig.DEFAULT
+    }
+
+    fun getRemoteConfigEtag(): String {
+        return prefs.getString(KEY_REMOTE_CONFIG_ETAG, "") ?: ""
+    }
+
+    fun effectiveUnblockGrantsMs(): Map<String, Long> {
+        val compiled = com.blocker.app.guard.WeeklyQuarantineEngine.COMPILED_UNBLOCK_GRANTS_MS
+        val remote = _remoteConfig.value.unblockGrantsMs
+        if (remote.isEmpty()) return compiled
+        if (compiled.isEmpty()) return remote
+        val merged = LinkedHashMap<String, Long>(compiled.size + remote.size)
+        merged.putAll(compiled)
+        for ((key, ts) in remote) {
+            val prev = merged[key] ?: 0L
+            if (ts > prev) merged[key] = ts
+        }
+        return merged
+    }
+
+    @Synchronized
+    fun saveRemoteConfig(config: RemoteConfig, etag: String?, syncedAtMs: Long) {
+        val edit = prefs.edit()
+            .putString(KEY_REMOTE_CONFIG_JSON, RemoteConfig.serialize(config))
+            .putLong(KEY_REMOTE_CONFIG_SYNC_MS, syncedAtMs)
+        if (!etag.isNullOrBlank()) {
+            edit.putString(KEY_REMOTE_CONFIG_ETAG, etag.trim())
+        }
+        edit.apply()
+
+        _remoteConfig.value = config
+        _lastRemoteConfigSyncMs.value = syncedAtMs
+
+        if (!config.enableProgressiveLockout) {
+            clearLockoutState()
+        }
+
+        // Re-apply merged unblock grants immediately so remote unblocks take effect at once
+        val updatedQuarantine = com.blocker.app.guard.WeeklyQuarantineEngine.applyUnblockGrants(
+            state = _quarantineState.value,
+            unblockGrantsMs = effectiveUnblockGrantsMs()
+        )
+        if (updatedQuarantine != _quarantineState.value) {
+            saveQuarantineState(updatedQuarantine)
+        }
+    }
+
+    fun recordRemoteConfigNotModified(syncedAtMs: Long) {
+        prefs.edit().putLong(KEY_REMOTE_CONFIG_SYNC_MS, syncedAtMs).apply()
+        _lastRemoteConfigSyncMs.value = syncedAtMs
+    }
+
     private fun loadQuarantineStateInternal(): com.blocker.app.guard.WeeklyQuarantineState {
         val raw = prefs.getString(KEY_WEEKLY_QUARANTINE_JSON, "")
         val parsed = com.blocker.app.guard.WeeklyQuarantineEngine.deserialize(raw)
-        val granted = com.blocker.app.guard.WeeklyQuarantineEngine.applyUnblockGrants(parsed)
+        val granted = com.blocker.app.guard.WeeklyQuarantineEngine.applyUnblockGrants(
+            state = parsed,
+            unblockGrantsMs = effectiveUnblockGrantsMs()
+        )
         if (granted != parsed) {
             prefs.edit()
                 .putString(KEY_WEEKLY_QUARANTINE_JSON, com.blocker.app.guard.WeeklyQuarantineEngine.serialize(granted))
@@ -289,7 +353,10 @@ class BlockerPreferences(context: Context) {
 
     @Synchronized
     fun saveQuarantineState(state: com.blocker.app.guard.WeeklyQuarantineState) {
-        val cleaned = com.blocker.app.guard.WeeklyQuarantineEngine.applyUnblockGrants(state)
+        val cleaned = com.blocker.app.guard.WeeklyQuarantineEngine.applyUnblockGrants(
+            state = state,
+            unblockGrantsMs = effectiveUnblockGrantsMs()
+        )
         prefs.edit()
             .putString(KEY_WEEKLY_QUARANTINE_JSON, com.blocker.app.guard.WeeklyQuarantineEngine.serialize(cleaned))
             .apply()
@@ -352,6 +419,9 @@ class BlockerPreferences(context: Context) {
         private const val KEY_LOCKOUT_LEVEL = "lockout_escalation_level"
         private const val KEY_LOCKOUT_STRIKES = "lockout_strike_timestamps"
         private const val KEY_WEEKLY_QUARANTINE_JSON = "weekly_quarantine_json"
+        private const val KEY_REMOTE_CONFIG_JSON = "remote_config_json"
+        private const val KEY_REMOTE_CONFIG_ETAG = "remote_config_etag"
+        private const val KEY_REMOTE_CONFIG_SYNC_MS = "remote_config_sync_ms"
         private const val MAX_RECENT_EVENTS = 50
 
         fun normalizeDomainInput(input: String): String? {

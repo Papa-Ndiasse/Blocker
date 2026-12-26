@@ -111,10 +111,12 @@ fun BlockerRootScreen(
     val hardening by viewModel.hardening.collectAsState()
     val recentEvents by viewModel.recentEvents.collectAsState()
     val quarantineState by viewModel.quarantineState.collectAsState()
+    val lastRemoteConfigSyncMs by viewModel.lastRemoteConfigSyncMs.collectAsState()
     val installedTorPackages by viewModel.installedTorPackages.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
     val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsState()
     val isSyncingQuarantine by viewModel.isSyncingQuarantine.collectAsState()
+    val isSyncingRemoteConfig by viewModel.isSyncingRemoteConfig.collectAsState()
     val banner by viewModel.statusBanner.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -166,6 +168,7 @@ fun BlockerRootScreen(
                     blocklistCount = blocklistCount,
                     lastSyncMs = lastSyncMs,
                     lastUpdateCheckMs = lastUpdateCheckMs,
+                    lastRemoteConfigSyncMs = lastRemoteConfigSyncMs,
                     hasGithubToken = githubToken.isNotBlank() || BuildConfig.GITHUB_UPDATE_TOKEN.isNotBlank(),
                     recentEvents = recentEvents,
                     quarantineState = quarantineState,
@@ -173,6 +176,7 @@ fun BlockerRootScreen(
                     isSyncing = isSyncing,
                     isCheckingUpdate = isCheckingUpdate,
                     isSyncingQuarantine = isSyncingQuarantine,
+                    isSyncingRemoteConfig = isSyncingRemoteConfig,
                     onRequestDeviceAdmin = onRequestDeviceAdmin,
                     onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
                     onRefreshStatus = viewModel::refreshStatus,
@@ -180,6 +184,7 @@ fun BlockerRootScreen(
                     onSyncNow = viewModel::syncBlocklistsNow,
                     onCheckUpdateNow = viewModel::checkGitHubUpdateNow,
                     onSyncQuarantineNow = viewModel::syncQuarantineToGitHubNow,
+                    onSyncRemoteConfigNow = viewModel::syncRemoteConfigNow,
                     onUninstallTor = viewModel::uninstallTorPackage,
                     onSaveGithubToken = viewModel::saveGithubToken
                 )
@@ -259,6 +264,7 @@ private fun DashboardTab(
     blocklistCount: Int,
     lastSyncMs: Long,
     lastUpdateCheckMs: Long,
+    lastRemoteConfigSyncMs: Long,
     hasGithubToken: Boolean,
     recentEvents: List<BlockedEvent>,
     quarantineState: WeeklyQuarantineState,
@@ -266,6 +272,7 @@ private fun DashboardTab(
     isSyncing: Boolean,
     isCheckingUpdate: Boolean,
     isSyncingQuarantine: Boolean,
+    isSyncingRemoteConfig: Boolean,
     onRequestDeviceAdmin: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
     onRefreshStatus: () -> Unit,
@@ -273,6 +280,7 @@ private fun DashboardTab(
     onSyncNow: () -> Unit,
     onCheckUpdateNow: () -> Unit,
     onSyncQuarantineNow: () -> Unit,
+    onSyncRemoteConfigNow: () -> Unit,
     onUninstallTor: (String) -> Unit,
     onSaveGithubToken: (String) -> Unit
 ) {
@@ -723,6 +731,58 @@ private fun DashboardTab(
                             },
                             fontSize = 12.sp
                         )
+                    }
+                }
+            }
+        }
+
+        // 3a-bis. Live GitHub Remote Config Card (updates rules without recompiling APK!)
+        item(key = "remote_config_card") {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Config distante GitHub (sans recompiler)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (lastRemoteConfigSyncMs > 0L) {
+                                "Synchro auto Wi-Fi (30 min) • Dernière : ${formatDateTime(lastRemoteConfigSyncMs)}"
+                            } else {
+                                "Lit blocker_remote_config.json sur GitHub (déblocages & réglages à chaud)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onSyncRemoteConfigNow,
+                        enabled = !isSyncingRemoteConfig,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        if (isSyncingRemoteConfig) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.Black
+                            )
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Config", fontSize = 12.sp)
                     }
                 }
             }
